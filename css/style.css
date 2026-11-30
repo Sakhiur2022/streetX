@@ -415,3 +415,33 @@ button.tbtn { min-height: 32px; padding: 0; color: var(--teal); font-weight: 600
 /* numbers inside answer tables must never split mid-number */
 .vis th, .vis td { overflow-wrap: normal; word-break: normal; }
 .vis td:last-child, .vis td:nth-child(3) { white-space: nowrap; }
+
+/* ---------- Manual (owner's manual search, passages, Advice chip) ---------- */
+.mform { display: flex; gap: 8px; margin: 10px 0 14px; }
+.mform input { flex: 1; min-width: 0; margin: 0; }
+.mlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.mpass { padding: 12px 14px; background: var(--card); border: var(--edge); border-radius: 8px; box-shadow: var(--shadow); }
+.mhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.msec { color: var(--ink2); font-size: 14px; overflow-wrap: anywhere; }
+.mtext p { margin: 8px 0 0; overflow-wrap: anywhere; }
+.mja { margin-top: 10px; }
+.mja summary { display: flex; align-items: center; min-height: 40px; font-weight: 600; color: var(--teal); cursor: pointer; }
+.mja .mtext { padding-top: 2px; }
+
+/* Manual pictures. Frame and dashed rule match the Ask charts (.vis). Diagram line-art is black on white, so:
+   light mode multiplies the white away into the card colour; dark mode inverts it and screens the black away. */
+.figs { display: grid; gap: 2px; }
+.fig { margin-top: 10px; }
+.fig figcaption { font-family: var(--body); font-size: 15px; font-weight: 600; line-height: 1.35; padding-top: 6px; }
+button.figbtn { display: block; width: 100%; min-height: 0; margin: 0; padding: 0; gap: 0; border: 0; border-radius: 0; background: none; box-shadow: none; cursor: zoom-in; text-align: left; }
+button.figbtn:active { transform: none; }
+button.figbtn:focus-visible { outline: 3px solid var(--teal); outline-offset: 3px; }
+.figpaper { display: block; background: var(--card); border: var(--edge); border-radius: 6px; overflow: hidden; }
+.figpaper img { display: block; width: 100%; height: auto; mix-blend-mode: multiply; }
+.fig.big .figpaper img { max-height: 70vh; object-fit: contain; }
+.figfail .figpaper { min-height: 90px; display: grid; place-items: center; }
+.figfail .figpaper img { display: none; }
+.figfail .figpaper::after { content: "Picture unavailable"; color: var(--ink2); font-size: 14px; }
+@media (prefers-color-scheme: dark) {
+  .figpaper img { filter: invert(1) hue-rotate(180deg); mix-blend-mode: screen; }
+}
