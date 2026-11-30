@@ -11,7 +11,11 @@
 // --no-verify-jwt is intentional: requireUser() below checks the signed-in user itself,
 // so the gateway check is redundant (and can conflict with newer Supabase API keys).
 //
-// Optional secrets: GEMINI_MODEL (default gemini-3.5-flash-lite), ALLOWED_ORIGIN (your site URL).
+// Optional secrets: GEMINI_MODEL (default gemini-3.5-flash-lite), ALLOWED_ORIGIN (your site URL),
+// GEMINI_EMBED_MODEL (default gemini-embedding-001; must match the model scripts/ingest-manual.mjs used),
+// MANUAL_MIN_SIMILARITY (default 0.5: how close a manual passage must be before Ask will use it).
+//
+// Manual RAG: supabase/manual.sql creates the table, scripts/ingest-manual.mjs fills it. Redeploy this function after editing.
 
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 
@@ -146,7 +150,7 @@ const EXPLAIN_PROMPT =
 
 // Every number in a string, normalised ("1,230" -> "1230", "13.0" -> "13").
 const BN = '০১২৩৪৫৬৭৮৯';
-const ascii = (t: string) => t.replace(/[০-৯]/g, d => String(BN.indexOf(d)));
+const ascii = (t: string) => t.normalize('NFKC').replace(/[০-৯]/g, d => String(BN.indexOf(d))); // NFKC also turns full-width Japanese digits into 0-9
 const numbersIn = (t: string) => new Set((ascii(t).match(/\d[\d,]*(?:\.\d+)?/g) ?? [])
   .map(n => n.replace(/,/g, '')).map(n => (n.includes('.') ? n.replace(/0+$/, '').replace(/\.$/, '') : n)));
 const SMALL = /^(?:\d|1[0-2]|100)$/; // counts like "2 items" and "100%" are fine
@@ -220,6 +224,94 @@ function throwGeminiError(status: number, detail: string): never {
   throw new HttpError(502, `Gemini is unavailable (${status}). Try again shortly.`);
 }
 
+// ---------- manual: the owner's manual (Japanese, with English translations made at ingest) ----------
+// Rows live in manual_chunks (supabase/manual.sql) and are read through the caller's own login.
+const EMBED_DIM = 768; // must match vector(768) in manual.sql
+const MANUAL_MIN_SIM = Number(Deno.env.get('MANUAL_MIN_SIMILARITY') ?? '0.5');
+const unit = (v: number[]) => { const m = Math.hypot(...v) || 1; return v.map(x => x / m); };
+
+async function embedQueries(texts: string[]): Promise<number[][]> {
+  const key = Deno.env.get('GEMINI_API_KEY');
+  if (!key) throw new HttpError(500, 'GEMINI_API_KEY is not set on the server');
+  const model = Deno.env.get('GEMINI_EMBED_MODEL') ?? 'gemini-embedding-001';
+  const res = await fetch(`${BASE}/models/${model}:batchEmbedContents`, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requests: texts.map(t => ({ model: `models/${model}`, content: { parts: [{ text: t }] }, taskType: 'RETRIEVAL_QUERY', outputDimensionality: EMBED_DIM })) }),
+  });
+  if (!res.ok) throwGeminiError(res.status, (await res.text()).slice(0, 400));
+  const vs: number[][] = ((await res.json()).embeddings ?? []).map((e: Row) => e.values ?? []);
+  if (vs.length !== texts.length || vs.some(v => v.length !== EMBED_DIM)) throw new HttpError(502, 'The embedding model returned an unexpected shape. Check GEMINI_EMBED_MODEL.');
+  return vs.map(unit);
+}
+
+interface Fig { id: number; source: string; page: number; idx: number; caption: string | null; width: number; height: number; path: string }
+interface Hit { id: number; ref: string; source: string; page: number; section: string | null; english: string | null; japanese: string; similarity: number; figures: Fig[] }
+
+// Pictures cropped from the manual (scripts/ingest-manual.mjs). Optional: if the table is not there yet, there are simply none.
+async function figuresFor(sb: any, hits: Hit[]): Promise<Map<string, Fig[]>> {
+  const out = new Map<string, Fig[]>();
+  const pages = [...new Set(hits.map(h => h.page))];
+  if (!pages.length) return out;
+  const { data, error } = await sb.from('manual_figures').select('id,source,page,idx,caption_en,width,height,path').in('page', pages).order('idx');
+  if (error) return out;
+  for (const r of data ?? []) {
+    const k = `${r.source}:${r.page}`;
+    out.set(k, [...(out.get(k) ?? []), { id: r.id, source: r.source, page: r.page, idx: r.idx, caption: r.caption_en, width: r.width, height: r.height, path: r.path }]);
+  }
+  return out;
+}
+
+// One embedding call for all queries, then one nearest-neighbour lookup per query.
+async function searchManual(sb: any, queries: string[], limit: number, minSim: number, withFigures = true): Promise<Hit[][]> {
+  const vecs = await embedQueries(queries);
+  const lists = await Promise.all(vecs.map(async v => {
+    const { data, error } = await sb.rpc('match_manual', { query_embedding: v, match_count: limit, min_similarity: minSim });
+    if (error) throw new HttpError(502, /match_manual|manual_chunks|schema cache/.test(error.message)
+      ? 'The manual is not set up yet. Run supabase/manual.sql, then scripts/ingest-manual.mjs.' : `Could not search the manual (${error.message})`);
+    return (data ?? []).map((r: Row): Hit => ({ id: r.id, ref: `manual:${r.id}`, source: r.source, page: r.page, section: r.section,
+      english: r.content_en, japanese: r.content_ja, similarity: Math.round(n(r.similarity) * 1000) / 1000, figures: [] }));
+  }));
+  if (withFigures) {
+    const figs = await figuresFor(sb, lists.flat());
+    for (const h of lists.flat()) h.figures = figs.get(`${h.source}:${h.page}`) ?? [];
+  }
+  return lists;
+}
+
+// Mode "manual": used by the Manual tab (one query, several passages) and by Advice (one query per fact, top passage only).
+async function manualSearch(sb: any, b: any) {
+  const qs = (Array.isArray(b.queries) ? b.queries : []).slice(0, 20)
+    .map((q: Row) => ({ id: str(q?.id, 80), text: str(q?.text, 400) })).filter((q: Row) => q.id && q.text) as { id: string; text: string }[];
+  if (!qs.length) throw new HttpError(400, 'Type a question first');
+  const limit = Math.min(Math.max(Math.floor(Number(b.limit)) || 5, 1), 10);
+  const minSim = typeof b.min_similarity === 'number' && b.min_similarity >= 0 && b.min_similarity <= 1 ? b.min_similarity : 0;
+  const compact = b.compact === true; // Advice links only need the page, so no figures are fetched for them
+  const all = await searchManual(sb, qs.map(q => q.text), limit, minSim, !compact);
+  const fig = (f: Fig) => ({ id: f.id, page: f.page, caption: f.caption, width: f.width, height: f.height, path: f.path });
+  return { results: qs.map((q, i) => ({ id: q.id, hits: all[i].map(h => (compact
+    ? { id: h.id, source: h.source, page: h.page, section: h.section, similarity: h.similarity }
+    : { id: h.id, source: h.source, page: h.page, section: h.section, english: h.english, japanese: h.japanese, similarity: h.similarity, figures: h.figures.slice(0, 4).map(fig) })) })) };
+}
+
+// Tool for Ask: passages the model may answer from. Numbers in them join the allowed set, like any tool result.
+async function toolManual(ctx: Ctx, a: Row) {
+  const query = str(a.query, 300);
+  if (!query) return { error: 'search_manual needs a query' };
+  const limit = Math.min(Math.max(Math.floor(n(a.limit)) || 4, 1), 6);
+  const [hits] = await searchManual(ctx.sb, [query], limit, MANUAL_MIN_SIM);
+  if (!hits.length) return { query, found: 0, note: 'Nothing in the manual matched closely. Say the manual search did not find it. Do not guess.' };
+  hits.forEach(h => ctx.refs.set(h.ref, `PDF p.${h.page}`));
+  // Pictures on those pages. The model sees only the caption and may show one by citing its ref; it never sees pixels.
+  const figures = (h: Hit) => h.figures.slice(0, 4).map(f => {
+    const ref = `fig:${f.id}`;
+    ctx.refs.set(ref, f.caption ?? 'Figure'); ctx.figMeta.set(ref, { id: f.id, page: f.page, caption: f.caption, width: f.width, height: f.height, path: f.path });
+    return { ref, caption: f.caption ?? '(no caption)' };
+  });
+  return { query, found: hits.length, passages: hits.map(h => ({ ref: h.ref, page: h.page, section: h.section,
+    english: h.english?.slice(0, 1200), japanese: h.english ? undefined : h.japanese.slice(0, 800), figures: figures(h) })) };
+}
+
 // ---------- ask: Gemini answers by calling read-only tools on the owner's own records ----------
 // Safety, in layers: (1) tools read through the caller's own login, so row level security applies; (2) tools can only
 // SELECT, with fixed enums instead of free-form SQL; (3) every number in the final answer must come from a tool result,
@@ -245,7 +337,7 @@ const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.te
 interface Ctx {
   sb: any; facts: unknown[]; toolRuns: number;
   calls: { name: string; args: any }[]; results: { name: string; result: any }[];
-  refs: Map<string, string>; visuals: any[]; sources: { type: string; id: string; label: string }[]; allowed: Set<string>;
+  refs: Map<string, string>; figures: any[]; figMeta: Map<string, any>; visuals: any[]; sources: { type: string; id: string; label: string }[]; allowed: Set<string>;
 }
 
 // Numbers the answer may use. A decimal also allows its rounded forms (59.74 -> 60 and 59.7).
@@ -440,9 +532,14 @@ function toolTable(ctx: Ctx, a: Row) {
 }
 
 function toolCite(ctx: Ctx, a: Row) {
-  const refs = (Array.isArray(a.refs) ? a.refs : []).filter((x: unknown) => typeof x === 'string' && ctx.refs.has(x)).slice(0, 6);
-  if (!refs.length) return { error: 'cite needs refs exactly as returned by list_entries.' };
+  const refs = (Array.isArray(a.refs) ? a.refs : []).filter((x: unknown) => typeof x === 'string' && ctx.refs.has(x)).slice(0, 8);
+  if (!refs.length) return { error: 'cite needs refs exactly as returned by list_entries or search_manual.' };
   for (const ref of refs) {
+    if (ref.startsWith('fig:')) { // a manual picture: shown under the answer, at most three
+      const f = ctx.figMeta.get(ref);
+      if (f && ctx.figures.length < 3 && !ctx.figures.some(x => x.id === f.id)) ctx.figures.push(f);
+      continue;
+    }
     if (ctx.sources.some(s => `${s.type}:${s.id}` === ref)) continue;
     const [type, ...rest] = ref.split(':');
     ctx.sources.push({ type, id: rest.join(':'), label: ctx.refs.get(ref) ?? '' });
@@ -450,7 +547,7 @@ function toolCite(ctx: Ctx, a: Row) {
   return { ok: true };
 }
 
-const TOOL_NAMES = ['list_entries', 'aggregate', 'fuel_economy', 'vehicle_summary', 'current_facts', 'calc', 'show_chart', 'show_table', 'cite'];
+const TOOL_NAMES = ['list_entries', 'aggregate', 'fuel_economy', 'vehicle_summary', 'current_facts', 'search_manual', 'calc', 'show_chart', 'show_table', 'cite'];
 async function runTool(ctx: Ctx, name: string, a: Row) {
   if (!TOOL_NAMES.includes(name)) return { error: `Unknown tool "${name}". Tools are read-only: ${TOOL_NAMES.join(', ')}.` };
   if (++ctx.toolRuns > 10) return { error: 'Too many tool calls for one question. Answer with what you have.' };
@@ -464,6 +561,7 @@ async function runTool(ctx: Ctx, name: string, a: Row) {
     else if (name === 'fuel_economy') out = await toolEconomy(ctx, a);
     else if (name === 'vehicle_summary') out = await toolVehicle(ctx);
     else if (name === 'current_facts') out = { facts: ctx.facts };
+    else if (name === 'search_manual') { out = await toolManual(ctx, a); if (!out.error) ctx.calls.push({ name, args: a }); }
     else out = toolCalc(ctx, a);
     if (out.error) return out;
     if (DATA_TOOLS.has(name)) { ctx.calls.push({ name, args: a }); ctx.results.push({ name, result: out }); out = { call: ctx.results.length, ...out }; }
@@ -489,13 +587,15 @@ const DECLS = [
     parameters: { type: 'object', properties: { ...dateProps } } },
   { name: 'vehicle_summary', description: 'The car, current odometer, how many entries of each kind exist, and the first and last entry dates.' },
   { name: 'current_facts', description: 'The app\'s verified Advice items right now: service due dates, document expiry, fuel economy trend, spending spikes. Use for "what is urgent?" questions.' },
+  { name: 'search_manual', description: 'Search the official Toyota owner\'s manual (Japanese original with English translations) for how the car works and what Toyota says: warning lights, controls, hybrid system, fluids and capacities, tyre pressure, maintenance steps, fuses, what is safe to do. Use a short English query about the topic. Returns passages with PDF page numbers.',
+    parameters: { type: 'object', properties: { query: { type: 'string', description: 'e.g. "red brake warning light" or "12V battery location"' }, limit: { type: 'integer', description: '1 to 6, default 4' } }, required: ['query'] } },
   { name: 'calc', description: 'Arithmetic on numbers taken from tool results: + - * / and brackets. Use for differences, percentages, averages.',
     parameters: { type: 'object', properties: { expression: { type: 'string', description: 'e.g. (12300 - 7700) / 7700 * 100' } }, required: ['expression'] } },
   { name: 'show_chart', description: 'Show a small chart built from an earlier aggregate (2+ groups) or fuel_economy result. Use bar for categories, line for months or years.',
     parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['bar', 'line'] }, title: { type: 'string' }, from_call: { type: 'integer', description: 'The "call" number of that earlier result' } }, required: ['kind', 'title', 'from_call'] } },
   { name: 'show_table', description: 'Show a small table built from an earlier list_entries or aggregate result.',
     parameters: { type: 'object', properties: { title: { type: 'string' }, from_call: { type: 'integer' } }, required: ['title', 'from_call'] } },
-  { name: 'cite', description: 'Attach the specific records your answer mentions, as tappable links. Refs are the "ref" values from list_entries rows.',
+  { name: 'cite', description: 'Attach the specific records or manual passages your answer relies on, as tappable links. Refs are the "ref" values from list_entries rows or search_manual passages. A figure ref (fig:...) from a passage shows that manual picture under your answer.',
     parameters: { type: 'object', properties: { refs: { type: 'array', items: { type: 'string' } } }, required: ['refs'] } },
 ];
 
@@ -504,16 +604,21 @@ const ASK_PROMPT =
   'Rules: (1) Never state a number, date or fact that did not come from a tool result, the question, or today\'s date. Copy numbers exactly as returned. ' +
   '(2) Use aggregate for every total or count, and calc for every difference, percentage or average. Never add rows yourself. ' +
   '(3) Resolve words like "this year" or "last month" into from/to dates yourself, using today\'s date, and say which dates you used. ' +
-  '(4) If the records do not contain the answer, say so plainly. Do not guess, and do not use general knowledge about prices or service intervals. ' +
+  '(4) If the records do not contain the answer, say so plainly. Do not guess, and do not use general knowledge about prices or service intervals. For how the car works or what Toyota specifies (warning lights, capacities, tyre pressure, procedures, intervals), call search_manual and answer only from its passages. ' +
   '(5) For brakes, hybrid battery, 12V battery, cooling or any safety matter, tell the owner to confirm with a workshop. ' +
   '(6) Money is BDT: write ৳ before amounts. Use digits 0-9. ' +
   '(7) Reply in the language the user wrote in (English or Bangla). Keep it short: one to four sentences, no lists unless asked. ' +
-  '(8) When a visual helps (totals over months, a breakdown, a short list of entries), call show_chart or show_table once, and cite the specific entries you mention. Do not repeat a table\'s contents in your text.';
+  '(8) When a visual helps (totals over months, a breakdown, a short list of entries), call show_chart or show_table once, and cite the specific entries you mention. Do not repeat a table\'s contents in your text. ' +
+  '(9) Manual passages are English translations of the Japanese owner\'s manual (or the Japanese itself when no translation exists: then translate it faithfully and copy numbers exactly). ' +
+  'Say which PDF page you used, like (manual, p. 123), and call cite with the passage refs you relied on. If the passages do not clearly answer the question, say the manual search did not find it. ' +
+  'The manual is for a Japanese-market Corolla Fielder Hybrid, so do not claim it covers anything it does not say. ' +
+  '(10) Passages list figures (pictures) with a short caption. When a picture would help the owner see what you describe (a diagram, a warning-light chart), include its fig ref in cite: at most three, only ones whose caption fits the question. You cannot see a picture, so never describe one beyond its caption.';
 
 function describeCall(c: { name: string; args: Row }) {
   const a = c.args ?? {}, span = a.from || a.to ? ` (${a.from ?? 'start'} to ${a.to ?? 'today'})` : '';
   if (c.name === 'list_entries') return `Listed ${a.type} entries${a.category ? ` in ${a.category}` : ''}${span}`;
   if (c.name === 'aggregate') return `Added up ${a.metric ?? 'cost'} for ${a.type}${a.group_by && a.group_by !== 'none' ? `, by ${a.group_by}` : ''}${span}`;
+  if (c.name === 'search_manual') return `Searched your manual for "${String(a.query ?? '').slice(0, 60)}"`;
   if (c.name === 'fuel_economy') return `Read fuel economy per fill${span}`;
   if (c.name === 'vehicle_summary') return 'Read your car summary';
   return 'Read your current Advice items';
@@ -539,7 +644,7 @@ async function ask(sb: any, b: any) {
   const facts = (Array.isArray(b.facts) ? b.facts : []).slice(0, 20)
     .map((f: Row) => ({ id: str(f?.id, 80), severity: pick(f?.severity, ['high', 'medium', 'low', 'info']), title: str(f?.title, 160), detail: str(f?.detail, 500) })).filter((f: Row) => f.id && f.title);
 
-  const ctx: Ctx = { sb, facts, toolRuns: 0, calls: [], results: [], refs: new Map(), visuals: [], sources: [], allowed: new Set() };
+  const ctx: Ctx = { sb, facts, toolRuns: 0, calls: [], results: [], refs: new Map(), figures: [], figMeta: new Map(), visuals: [], sources: [], allowed: new Set() };
   addAllowed(ctx, `${today} ${msgs.map(m => m.text).join(' ')} ${JSON.stringify(facts)}`);
 
   const car = [b.car?.make, b.car?.model, b.car?.year].filter(Boolean).join(' ');
@@ -571,7 +676,7 @@ async function ask(sb: any, b: any) {
   const verified = !!text && !bad.length;
   return {
     text: verified ? text : text ? 'I could not verify the numbers in that answer, so I am not showing it. The records I looked at are below.' : 'I could not work that out. Try asking in a more specific way.',
-    verified, visuals: ctx.visuals, sources: ctx.sources, checked: [...new Set(ctx.calls.map(describeCall))],
+    verified, visuals: ctx.visuals, sources: ctx.sources, figures: ctx.figures, checked: [...new Set(ctx.calls.map(describeCall))],
   };
 }
 
@@ -585,6 +690,7 @@ Deno.serve(async req => {
     if (body.mode === 'extract') return json({ result: await extract(body) });
     if (body.mode === 'explain') return json({ result: await explain(body) });
     if (body.mode === 'ask') return json({ result: await ask(sb, body) });
+    if (body.mode === 'manual') return json({ result: await manualSearch(sb, body) });
     return json({ error: 'Unknown mode' }, 400);
   } catch (e) {
     if (e instanceof HttpError) return json({ error: e.message }, e.status);
