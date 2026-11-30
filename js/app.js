@@ -10,16 +10,17 @@ import { icon } from './icons.js';
 import { gauge, odometer, sparkline, spendBars } from './viz.js';
 import { detailHtml } from './detail.js';
 import { answerHtml } from './chat.js';
+import { passageCard, passageSheet, manualChip, LINK_MIN_SIMILARITY, TAB_MIN_SIMILARITY, LINK_KINDS } from './manual.js';
 import { computeFacts, outcomeFacts, applyFeedback, staleFeedbackKeys, countBySeverity, signature, severityRank, SEVERITY_LABEL } from './facts.js';
 
 const $ = s => document.querySelector(s);
-const state = { vehicle: null, advice: null, chat: null, askFacts: null, asking: false };
+const state = { vehicle: null, advice: null, chat: null, askFacts: null, asking: false, manual: { q: '', hits: null, loading: false, error: '' }, manualLinks: new Map() };
 
 // [key, nav label, icon, secondary?]  Secondary pages live behind "More" on phones.
 const PAGES = [
   ['home', 'Home', 'home'], ['fuel', 'Fuel', 'fuel'], ['maintenance', 'Service', 'wrench'], ['document', 'Docs', 'doc'], ['ask', 'Ask', 'chat'],
   ['expense', 'Expenses', 'receipt', true], ['incident', 'Incidents', 'alert', true],
-  ['reminders', 'Service intervals', 'clock', true], ['advice', 'Advice', 'spark', true],
+  ['reminders', 'Service intervals', 'clock', true], ['advice', 'Advice', 'spark', true], ['manual', 'Manual', 'book', true],
 ];
 const STAMP = { overdue: 'Overdue', soon: 'Due soon', ok: 'OK', never: 'Not logged' };
 
@@ -105,6 +106,7 @@ async function route() {
     else if (page === 'reminders') await viewReminders(view);
     else if (page === 'advice') await viewAdvice(view);
     else if (page === 'ask') await viewAsk(view);
+    else if (page === 'manual') viewManual(view);
     else if (TYPES[page]) await viewLog(view, page);
     else location.hash = 'home';
   } catch (e) { view.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
@@ -363,6 +365,7 @@ function adviceModel() {
   return { all, ...applyFeedback(all, d.feedback, t) };
 }
 
+const linkKey = f => `${f.key}|${f.title}`;
 const evChips = ev => (ev ?? []).map(e => `<button type="button" class="chip ev" data-ev="${esc(e.type)}:${esc(e.id)}">${esc(e.label)}</button>`).join('');
 
 function factHtml(f, ai) {
@@ -372,6 +375,7 @@ function factHtml(f, ai) {
       <div class="fhead"><h3>${esc(f.title)}</h3><span class="stamp ${SEV_STAMP[f.severity]}">${SEVERITY_LABEL[f.severity]}</span></div>
       <p>${esc(f.detail)}</p>
       ${f.reopened ? '<p class="fnote">Changed since you hid it.</p>' : ''}
+      ${manualChip(state.manualLinks.get(linkKey(f)))}
       ${note && (note.why || note.action) ? `<div class="ai"><span class="aitag">AI</span>${note.why ? `<p>${esc(note.why)}</p>` : ''}${note.action ? `<p><b>Next:</b> ${esc(note.action)}</p>` : ''}</div>` : ''}
       ${f.checks?.length ? `<h4>Worth checking (possible causes, not proven)</h4><ul class="checks">${f.checks.map(c => `<li><span>${esc(c.text)}</span>${c.evidence?.length ? `<div class="evid">${evChips(c.evidence)}</div>` : ''}</li>`).join('')}</ul>` : ''}
       ${f.evidence?.length ? `<div class="evid"><span>Evidence</span>${evChips(f.evidence)}</div>` : ''}
@@ -421,6 +425,7 @@ function paintAdvice(view) {
 
   $('#hidden-facts')?.addEventListener('toggle', e => { state.hiddenOpen = e.target.open; });
   view.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => { const [type, ...rest] = b.dataset.ev.split(':'); openEvidence(type, rest.join(':')); });
+  view.querySelectorAll('[data-man]').forEach(b => b.onclick = () => openManualPassage(b.dataset.man));
 
   view.querySelectorAll('[data-fb]').forEach(b => b.onclick = async () => {
     const f = visible.find(x => x.key === b.dataset.key);
@@ -473,10 +478,56 @@ async function viewAdvice(view) {
     state.advData.feedback = state.advData.feedback.filter(f => !stale.includes(f.fact_key));
   }
   paintAdvice(view);
+  loadManualLinks(view);
+}
+
+// Looks each car-related Advice item up in the manual (one embedding call for all of them, no text generation).
+// Quiet by design: if the manual is not loaded or the function is not redeployed, Advice simply has no manual chips.
+async function loadManualLinks(view) {
+  const todo = adviceModel().visible.filter(f => LINK_KINDS.includes(f.kind) && !state.manualLinks.has(linkKey(f))).slice(0, 12);
+  if (!todo.length) return;
+  try {
+    const { results } = await ai.manual(todo.map(f => ({ id: f.key, text: f.title })), { limit: 1, min_similarity: LINK_MIN_SIMILARITY, compact: true });
+    const top = new Map(results.map(r => [r.id, r.hits[0] ?? null]));
+    for (const f of todo) state.manualLinks.set(linkKey(f), top.get(f.key) ?? null);
+  } catch { return; }
+  if (location.hash.slice(1) === 'advice' && todo.some(f => state.manualLinks.get(linkKey(f)))) paintAdvice(view);
+}
+
+// Manual pictures: the markup carries no image address (the bucket is private). Sign the links, set them, wire "enlarge".
+async function hydrateFigures(root) {
+  const imgs = [...root.querySelectorAll('img[data-figpath]')];
+  if (!imgs.length) return;
+  let urls = {};
+  try { urls = await db.figureUrls(imgs.map(i => i.dataset.figpath)); } catch { /* every picture falls through to "unavailable" */ }
+  for (const img of imgs) {
+    const url = urls[img.dataset.figpath];
+    img.onerror = () => img.closest('figure')?.classList.add('figfail');
+    if (url) img.src = url; else img.closest('figure')?.classList.add('figfail');
+  }
+}
+
+async function openFigure(path, caption, page) {
+  try {
+    const url = (await db.figureUrls([path]))[path];
+    if (!url) throw new Error('That picture is not available right now.');
+    openSheet(`<h2 class="mh">Owner's manual</h2>
+      <figure class="vis fig big"><span class="figpaper"><img src="${esc(url)}" alt="${esc(caption || 'Figure from the manual')}"></span>
+      <figcaption>${caption ? `${esc(caption)} ` : ''}<span class="fnote">Manual, PDF p.${esc(page)}</span></figcaption></figure>`);
+  } catch (e) { toast(e.message); }
+}
+
+function wireManual(view) {
+  hydrateFigures(view);
+  view.querySelectorAll('[data-fig]').forEach(b => b.onclick = () => openFigure(b.dataset.fig, b.dataset.cap, b.dataset.page));
+}
+
+async function openManualPassage(id) {
+  try { openSheet(passageSheet(await db.manualPassage(Number(id)))); } catch (e) { toast(e.message); }
 }
 
 // ---------- Ask: questions about your own records, answered with read-only tools ----------
-const STARTERS = ['How much did I spend on fuel this year?', 'When was my last oil change?', 'Which month cost me the most?', 'What is most urgent right now?'];
+const STARTERS = ['How much did I spend on fuel this year?', 'When was my last oil change?', 'Which month cost me the most?', 'What is most urgent right now?', 'What does the manual say about the 12V battery?'];
 
 async function askFacts() {
   state.advData = await loadAdviceData();
@@ -501,14 +552,15 @@ function paintAsk(view) {
     <h1>Ask</h1>
     ${chat.length ? '' : `<div class="starters">${STARTERS.map(q => `<button type="button" class="ghost" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>`}
     <div class="chat">${chat.map(m => m.role === 'user' ? `<div class="msg me">${esc(m.text)}</div>`
-      : m.pending ? '<div class="msg bot"><span class="aitag">AI</span><p class="mut">Looking through your records…</p></div>' : answerHtml(m)).join('')}</div>
+      : m.pending ? '<div class="msg bot"><span class="aitag">AI</span><p class="mut">Looking through your records and manual…</p></div>' : answerHtml(m)).join('')}</div>
     </div>
     <form class="askbar" id="askf">
       <input id="q" type="text" placeholder="Ask in English or Bangla" autocomplete="off" enterkeyhint="send" maxlength="500" aria-label="Your question" ${state.asking ? 'disabled' : ''}>
       <button id="send" ${state.asking ? 'disabled' : ''}>Ask</button>
     </form></div>`;
   view.querySelectorAll('[data-q]').forEach(b => b.onclick = () => sendAsk(view, b.dataset.q));
-  view.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => { const [type, ...rest] = b.dataset.ev.split(':'); openRecord(type, rest.join(':')); });
+  view.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => { const [type, ...rest] = b.dataset.ev.split(':'); (type === 'manual' ? openManualPassage : id => openRecord(type, id))(rest.join(':')); });
+  wireManual(view);
   $('#askf').onsubmit = e => { e.preventDefault(); sendAsk(view, $('#q').value); };
   // Bring the start of the newest answer into view (the end would sit behind the input bar).
   const bubbles = view.querySelectorAll('.chat > .msg');
@@ -540,6 +592,45 @@ async function viewAsk(view) {
   state.chat ??= [];
   paintAsk(view);
 }
+
+// ---------- Manual: search the owner's manual (Japanese, shown with an English translation) ----------
+const MANUAL_STARTERS = ['Hybrid system warning light', 'Tyre pressure and tyre size', 'Jump-starting the 12V battery', 'Engine oil type and capacity', 'Fuse box locations'];
+
+function paintManual(view) {
+  const m = state.manual;
+  view.innerHTML = `
+    <h1>Manual</h1>
+    <p class="sum">Search your car's owner's manual. Ask in English or Bangla. The manual is in Japanese, so each result shows an English translation, with the original one tap away.</p>
+    <form class="mform" id="mf">
+      <input id="mq" type="search" placeholder="e.g. what does the red battery light mean" autocomplete="off" enterkeyhint="search" maxlength="300" aria-label="Search the manual" value="${esc(m.q)}" ${m.loading ? 'disabled' : ''}>
+      <button id="msend" ${m.loading ? 'disabled' : ''}>Search</button>
+    </form>
+    ${m.error ? `<p class="err">${esc(m.error)}</p>` : ''}
+    ${m.loading ? '<p class="mut">Searching the manual…</p>'
+      : m.hits ? (m.hits.length ? `<ul class="mlist">${m.hits.map(passageCard).join('')}</ul>` : '<p class="calm">Nothing close in the manual. Try other words, or describe what you see or hear.</p>')
+      : `<div class="starters">${MANUAL_STARTERS.map(q => `<button type="button" class="ghost" data-mq="${esc(q)}">${esc(q)}</button>`).join('')}</div>`}`;
+  view.querySelectorAll('[data-mq]').forEach(b => b.onclick = () => searchManual(view, b.dataset.mq));
+  $('#mf').onsubmit = e => { e.preventDefault(); searchManual(view, $('#mq').value); };
+  wireManual(view);
+}
+
+async function searchManual(view, q) {
+  q = String(q ?? '').trim();
+  const m = state.manual;
+  if (!q || m.loading) return;
+  Object.assign(m, { q, loading: true, error: '', hits: null });
+  paintManual(view);
+  try {
+    const { results } = await ai.manual([{ id: 'q', text: q }], { limit: 5, min_similarity: TAB_MIN_SIMILARITY });
+    m.hits = results[0]?.hits ?? [];
+  } catch (e) {
+    m.error = e.message === 'Unknown mode' ? 'Redeploy the gemini function to search the manual.' : e.message;
+  }
+  m.loading = false;
+  if (location.hash.slice(1) === 'manual') paintManual(view);
+}
+
+function viewManual(view) { paintManual(view); }
 
 // ---------- shared form flow: render -> validate -> save -> upload -> notify ----------
 function fieldHtml(f, ctx, row) {
