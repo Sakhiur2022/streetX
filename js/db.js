@@ -52,14 +52,30 @@ export const ai = {
   },
   explain: (facts, car) => callGemini({ mode: 'explain', facts, car }),
   ask: (messages, facts, car, today) => callGemini({ mode: 'ask', messages, facts, car, today }),
+  // Search the owner's manual. queries = [{ id, text }]; returns { results: [{ id, hits }] }.
+  manual: (queries, opts = {}) => callGemini({ mode: 'manual', queries, ...opts }),
 };
 
+const figCache = new Map(); // storage path -> { url, exp }
 export const db = {
   // ---- auth ----
   session: async () => (await sb.auth.getSession()).data.session,
   signIn: (email, password) => ok(sb.auth.signInWithPassword({ email, password })),
   signOut: () => sb.auth.signOut(),
   onAuth: fn => sb.auth.onAuthStateChange((evt, s) => fn(evt, s)),
+
+  // ---- owner's manual (read-only, shared by every user; see supabase/manual.sql) ----
+  // Signed links to cropped manual pictures (private bucket "manual"); cached so re-painting a chat does not re-sign.
+  async figureUrls(paths) {
+    const now = Date.now();
+    const need = [...new Set(paths)].filter(p => !(figCache.get(p)?.exp > now));
+    if (need.length) {
+      const rows = await ok(sb.storage.from('manual').createSignedUrls(need, 3600));
+      for (const r of rows ?? []) if (r.signedUrl) figCache.set(r.path, { url: r.signedUrl, exp: now + 50 * 60 * 1000 });
+    }
+    return Object.fromEntries(paths.map(p => [p, figCache.get(p)?.url ?? null]));
+  },
+  manualPassage: id => ok(sb.from('manual_chunks').select('id,source,page,section,content_ja,content_en').eq('id', id).maybeSingle()),
 
   // ---- vehicle ----
   async vehicle() {
