@@ -2,8 +2,9 @@
 // database results on the server, never from numbers the model typed.
 import { esc, bdt, monthShort, niceDate } from './util.js';
 import { sparkline } from './viz.js';
+import { figuresBlock } from './manual.js';
 
-const TYPE_LABEL = { fuel: 'Fuel', maintenance: 'Service', expense: 'Expense', incident: 'Incident', document: 'Document' };
+const TYPE_LABEL = { fuel: 'Fuel', maintenance: 'Service', expense: 'Expense', incident: 'Incident', document: 'Document', manual: 'Manual' };
 const MONTH = /^\d{4}-\d{2}$/, DAY = /^\d{4}-\d{2}-\d{2}$/;
 const cap = s => s[0].toUpperCase() + s.slice(1);
 const pretty = l => MONTH.test(l) ? monthShort(l) : DAY.test(l) ? niceDate(l).replace(/ \d{4}$/, '') : cap(String(l).replace(/_/g, ' '));
@@ -38,7 +39,8 @@ export function answerHtml(m) {
     <span class="aitag">AI</span>
     <p>${esc(m.text)}</p>
     ${(m.visuals ?? []).map(visualHtml).join('')}
-    ${m.sources?.length ? `<div class="evid"><span>Records</span>${m.sources.map(s => `<button type="button" class="chip ev" data-ev="${esc(s.type)}:${esc(s.id)}">${esc(TYPE_LABEL[s.type] ?? s.type)}, ${esc(niceDate(s.label))}</button>`).join('')}</div>` : ''}
+    ${figuresBlock(m.figures)}
+    ${m.sources?.length ? `<div class="evid"><span>Records</span>${m.sources.map(s => `<button type="button" class="chip ev" data-ev="${esc(s.type)}:${esc(s.id)}">${esc(TYPE_LABEL[s.type] ?? s.type)}, ${esc(s.type === 'manual' ? s.label : niceDate(s.label))}</button>`).join('')}</div>` : ''}
     ${m.checked?.length ? `<p class="checked">Checked: ${m.checked.map(esc).join('; ')}</p>` : ''}
   </div>`;
 }
