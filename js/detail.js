@@ -10,22 +10,23 @@ const km = n => `${Number(n).toLocaleString('en-US')} km`;
 const gapDays = (a, b) => Math.round((Date.parse(a) - Date.parse(b)) / 864e5);
 const has = v => v !== null && v !== undefined && v !== '';
 const cap = s => (has(s) ? s[0].toUpperCase() + s.slice(1) : s);
+const tripRow = r => ['Trip', has(r.trip_km) ? `${km(r.trip_km)} since last refill` : null];
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 const FIELDS = {
   fuel: r => [
     ['Fuel', r.fuel_type === 'petrol' ? 'Petrol' : 'Octane'], ['Liters', `${r.liters} L`], ['Total cost', bdt(r.total_cost_bdt)],
-    ['Price per litre', `৳${Number(r.price_per_liter)}`], ['Odometer', km(r.odometer_km)],
+    ['Price per litre', `৳${Number(r.price_per_liter)}`], ['Odometer', km(r.odometer_km)], tripRow(r),
     ['Tank', r.is_full_tank ? 'Filled to full' : 'Partial fill'], ['Station', r.station], ['Notes', r.notes],
   ],
-  maintenance: r => [['Workshop', r.vendor], ['Odometer', km(r.odometer_km)], ['Notes', r.notes]],
+  maintenance: r => [['Workshop', r.vendor], ['Odometer', km(r.odometer_km)], tripRow(r), ['Notes', r.notes]],
   expense: r => [
     ['Category', label(OPTS.EXP, r.category)], ['Amount', bdt(r.amount_bdt)],
-    ['Odometer', has(r.odometer_km) ? km(r.odometer_km) : null], ['Notes', r.notes],
+    ['Odometer', has(r.odometer_km) ? km(r.odometer_km) : null], tripRow(r), ['Notes', r.notes],
   ],
   incident: r => [
     ['Location', r.location], ['What happened', r.description], ['Repair cost', bdt(r.repair_cost_bdt)],
-    ['Insurance claim', cap(r.claim_status)], ['Odometer', has(r.odometer_km) ? km(r.odometer_km) : null], ['Notes', r.notes],
+    ['Insurance claim', cap(r.claim_status)], ['Odometer', has(r.odometer_km) ? km(r.odometer_km) : null], tripRow(r), ['Notes', r.notes],
   ],
   document: r => [
     ['Document', label(OPTS.DOCS, r.doc_type)], ['Issued', has(r.issued_on) ? nice(r.issued_on) : null],
