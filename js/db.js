@@ -104,6 +104,7 @@ export const db = {
         p_odometer_km: payload.odometer_km, p_vendor: payload.vendor ?? null,
         p_notes: payload.notes ?? null, p_items: items,
       }));
+      await ok(sb.from(t.table).update({ trip_km: payload.trip_km ?? null }).eq('id', newId));
       row = { id: newId, vehicle_id: payload.vehicle_id };
     } else if (id) {
       [row] = await ok(sb.from(t.table).update(payload).eq('id', id).select());
@@ -162,6 +163,13 @@ export const db = {
   async odometer(vid) {
     const r = await ok(sb.from('vehicle_odometer').select('odometer_km').eq('vehicle_id', vid));
     return r[0]?.odometer_km ?? 0;
+  },
+  // Odometer at the most recent refill: the base a trip reading is added to (trip is reset at each refill).
+  async lastFuelOdometer(vid, excludeId = null) {
+    let q = sb.from('fuel_logs').select('odometer_km').eq('vehicle_id', vid);
+    if (excludeId) q = q.neq('id', excludeId);
+    const r = await ok(q.order('odometer_km', { ascending: false }).limit(1));
+    return r[0]?.odometer_km ?? null;
   },
   async firstOdometer(vid) {
     const r = await ok(sb.from('fuel_logs').select('odometer_km').eq('vehicle_id', vid).order('odometer_km').limit(1));
