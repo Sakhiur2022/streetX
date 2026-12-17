@@ -646,7 +646,8 @@ function fieldHtml(f, ctx, row) {
   if (f.type === 'textarea') return `<label class="${cls}">${lbl}<textarea name="${f.name}" rows="2" ${req}>${esc(row ? (def ?? '') : '')}</textarea></label>`;
   if (f.type === 'checkbox') return `<label class="switch"><input type="checkbox" name="${f.name}" ${def ? 'checked' : ''}><em>${lbl}</em></label>`;
   const num = f.type === 'number' ? `step="${f.step ?? 'any'}" min="0" inputmode="${f.step === 1 ? 'numeric' : 'decimal'}"` : '';
-  return `<label class="${cls}">${lbl}<input type="${f.type}" name="${f.name}" value="${esc(def ?? '')}" ${num} ${req} ${af}></label>`;
+  const hint = f.trip ? `<p class="hint" id="tripHint">${ctx.tripBase != null ? `Added to ${Number(ctx.tripBase).toLocaleString('en-US')} km (last refill)` : 'Log a refill first to use trip'}</p>` : '';
+  return `<label class="${cls}">${lbl}<input type="${f.type}" name="${f.name}" value="${esc(def ?? '')}" ${num} ${req} ${af}></label>${hint}`;
 }
 
 function collectItems(form) {
@@ -662,7 +663,11 @@ function collectItems(form) {
 
 async function openForm(type, row = null, preset = {}) {
   const t = TYPES[type];
-  const ctx = { odometer: row ? 0 : await db.odometer(state.vehicle.id), preset };
+  const hasTrip = t.fields.some(f => f.trip);
+  const tripBase = !hasTrip ? null
+    : (row && row.trip_km != null && row.odometer_km != null ? row.odometer_km - row.trip_km
+      : await db.lastFuelOdometer(state.vehicle.id, type === 'fuel' ? row?.id : null));
+  const ctx = { odometer: row ? 0 : await db.odometer(state.vehicle.id), preset, tripBase };
   const items = t.items ? (row ? (itemsOf(row).length ? itemsOf(row) : [{}]) : (preset.items?.length ? preset.items : [{}])) : [];
   const itemsBlock = t.items
     ? `<h3 class="sub">Services done</h3><div id="items">${items.map(itemHtml).join('')}</div>
@@ -687,6 +692,15 @@ async function openForm(type, row = null, preset = {}) {
     </form>`, { dismiss: false });
   const form = $('#f');
   $('#cancel').onclick = () => dlg.close();
+
+  if (hasTrip) { // trip + odometer of the last refill -> odometer; typing an odometer by hand clears the trip
+    const tripEl = form.elements['trip_km'], odoEl = form.elements['odometer_km'];
+    tripEl.addEventListener('input', () => {
+      if (tripBase == null || tripEl.value === '') return;
+      odoEl.value = tripBase + Number(tripEl.value);
+    });
+    odoEl.addEventListener('input', () => { tripEl.value = ''; });
+  }
 
   if (t.items) {
     const refresh = () => {
