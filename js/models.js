@@ -36,6 +36,7 @@ const odo = (required = true) => ({
   name: 'odometer_km', label: 'Odometer (km)', type: 'number', step: 1, required, half: true,
   default: required ? ctx => ctx.odometer || '' : undefined,
 });
+const trip = () => ({ name: 'trip_km', label: 'Trip (km since last refill)', type: 'number', step: 1, required: false, half: true, trip: true });
 const money = (name, lbl, required = true, half = false) => ({ name, label: lbl, type: 'number', step: 0.01, required, half, default: required ? 0 : undefined });
 const text = (name, lbl, required = false) => ({ name, label: lbl, type: 'text', required });
 const notes = () => ({ name: 'notes', label: 'Notes', type: 'textarea' });
@@ -47,7 +48,7 @@ export const TYPES = {
     fields: [
       { name: 'liters', label: 'Liters', type: 'number', step: 0.01, required: true, half: true, autofocus: true },
       { name: 'total_cost_bdt', label: 'Total cost (৳)', type: 'number', step: 0.01, required: true, half: true },
-      odo(), date(),
+      odo(), trip(), date(),
       { name: 'fuel_type', label: 'Fuel', type: 'select', options: [['octane', 'Octane'], ['petrol', 'Petrol']], default: 'octane' },
       { name: 'is_full_tank', label: 'Filled to full (pump auto-stop)', type: 'checkbox', default: true },
       text('station', 'Station'), notes(),
@@ -64,7 +65,7 @@ export const TYPES = {
   maintenance: {
     table: 'maintenance_logs', title: 'Service', noun: 'service', icon: 'wrench', dateField: 'logged_on', attach: true, scan: true,
     items: true, itemsBefore: 'notes', // one visit = several services, each with its own cost
-    fields: [date(), odo(), text('vendor', 'Workshop / shop'), notes()],
+    fields: [odo(), trip(), date(), text('vendor', 'Workshop / shop'), notes()],
     card: r => {
       const items = itemsOf(r);
       return {
@@ -80,7 +81,7 @@ export const TYPES = {
   expense: {
     table: 'expenses', title: 'Expenses', noun: 'expense', icon: 'receipt', dateField: 'logged_on', attach: true, scan: true,
     fields: [
-      date(), odo(false),
+      odo(false), trip(), date(),
       { name: 'category', label: 'Category', type: 'select', options: EXP, required: true },
       money('amount_bdt', 'Amount (৳)'), notes(),
     ],
@@ -91,7 +92,7 @@ export const TYPES = {
   incident: {
     table: 'incidents', title: 'Incidents', noun: 'incident', icon: 'alert', dateField: 'occurred_on', attach: true,
     fields: [
-      date('occurred_on', 'Date'), odo(false), text('location', 'Location'),
+      odo(false), trip(), date('occurred_on', 'Date'), text('location', 'Location'),
       { name: 'description', label: 'What happened', type: 'textarea', required: true },
       money('repair_cost_bdt', 'Repair cost (৳)', true, true),
       { name: 'claim_status', label: 'Insurance claim', type: 'select', default: 'none', half: true,
